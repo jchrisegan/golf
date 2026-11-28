@@ -73,12 +73,16 @@ function bestPlacement(state, player, card, level, rng) {
   const guess = sharp ? unseenAverage(state) : CASUAL_GUESS;
   const before = estimate(hand, cfg, guess);
   let best = { index: -1, gain: -Infinity };
+  let heldBack = false;
   for (let i = 0; i < hand.length; i++) {
     const next = withCard(hand, i, card);
     let gain = before - estimate(next, cfg, guess);
     if (sharp) {
       const goesOut = state.closer === null && next.every((c) => c.up);
-      if (goesOut && !safeToGoOut(state, player, next, guess)) continue;
+      if (goesOut && !safeToGoOut(state, player, next, guess)) {
+        if (gain >= 1) heldBack = true;
+        continue;
+      }
       if (!hand[i].up) gain += 0.3;
       else if (feedsNextPlayer(state, player, hand[i].card)) gain -= 1.5;
     } else {
@@ -86,7 +90,7 @@ function bestPlacement(state, player, card, level, rng) {
     }
     if (gain > best.gain) best = { index: i, gain };
   }
-  return best;
+  return { ...best, heldBack };
 }
 
 export function chooseInitialFlip(state, player, level, rng = Math.random) {
@@ -135,4 +139,41 @@ export function choosePlay(state, player, level, rng = Math.random) {
 export function chooseFlip(state, player, level, rng = Math.random) {
   const down = state.hands[player].flatMap((c, i) => (c.up ? [] : [i]));
   return down[Math.floor(rng() * down.length)];
+}
+
+// Why a card belongs in a slot, in terms a person at the table can check.
+function placementReason(state, player, card, index) {
+  const cfg = state.config;
+  const hand = state.hands[player];
+  const other = hand[partnerOf(index)];
+  if (other.up && other.card.r === card.r) return { why: 'pair' };
+  const old = hand[index];
+  if (old.up) return { why: 'replaceUp', old: old.card, saves: cardValue(old.card, cfg) - cardValue(card, cfg) };
+  return { why: 'replaceDown' };
+}
+
+// What the sharp player would do right now, and why. Used for hints and the
+// guided first hole. Returns one of:
+//   { step: 'open' }                                  opening flips
+//   { step: 'flip' }                                  flip owed after a discard
+//   { step: 'draw', pick: 'stock' | 'discard', card, why?, old?, saves? }
+//   { step: 'play', type: 'swap', index, card, why, old?, saves? }
+//   { step: 'play', type: 'discard', card, why: 'high' | 'holdBack' }
+export function advise(state, player) {
+  if (state.phase === 'flip') return { step: 'open' };
+  if (state.mustFlip) return { step: 'flip' };
+  if (!state.drawn) {
+    const top = state.discard[state.discard.length - 1] || null;
+    const pick = chooseDraw(state, player, 'sharp');
+    if (pick === 'stock') return { step: 'draw', pick, card: top };
+    const best = bestPlacement(state, player, top, 'sharp');
+    return { step: 'draw', pick, card: top, ...placementReason(state, player, top, best.index) };
+  }
+  const { card } = state.drawn;
+  const play = choosePlay(state, player, 'sharp');
+  if (play.type === 'swap') {
+    return { step: 'play', type: 'swap', index: play.index, card, ...placementReason(state, player, card, play.index) };
+  }
+  const best = bestPlacement(state, player, card, 'sharp');
+  return { step: 'play', type: 'discard', card, why: best.heldBack ? 'holdBack' : 'high' };
 }

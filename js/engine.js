@@ -18,10 +18,11 @@ export const DEFAULT_CONFIG = Object.freeze({
 });
 
 export const OUT_PENALTY = 10;
+export const JOKER_VALUE = -5;
 
 export function cardValue(card, cfg = DEFAULT_CONFIG) {
   switch (card.r) {
-    case 'JK': return -2;
+    case 'JK': return JOKER_VALUE;
     case 'K': return 0;
     case 'A': return 1;
     case 'J':

@@ -3,7 +3,7 @@ import * as G from './engine.js';
 import * as AI from './ai.js';
 import { sfx, setSoundEnabled, unlockAudio } from './sound.js';
 
-const VERSION = '1.0';
+const VERSION = '1.1';
 const SAVE_VERSION = 1;
 const COLORS = ['#5ab0ff', '#ff7aa8', '#5fe6b5', '#ffd166'];
 const BOT_NAMES = ['Birdie', 'Bogey', 'Caddie', 'Mulligan'];
@@ -48,6 +48,7 @@ function defaultSetup() {
   return {
     mode: 'table',
     holes: 9,
+    guide: true,
     rules: { jokers: false, twosNegative: true, flipOnDiscard: false, outPenalty: false },
     seats: [
       { kind: 'human', name: 'Player 1', level: 'sharp' },
@@ -76,7 +77,10 @@ const app = {
   epoch: 0,
   clusterAng: 0,
   seatEls: [],
-  settings: { sound: true, ...store.get('settings', {}) },
+  hint: null,
+  flash: {},
+  flashMark: {},
+  settings: { sound: true, hints: true, ...store.get('settings', {}) },
   setup: loadSetup(),
 };
 setSoundEnabled(app.settings.sound);
@@ -157,7 +161,7 @@ $('#home').addEventListener('click', (e) => {
 // ---------- Setup ----------
 
 const RULES = [
-  ['jokers', 'Jokers', 'Add two jokers, worth −2 each.'],
+  ['jokers', 'Jokers', `Add two jokers, worth ${signed(G.JOKER_VALUE)} each.`],
   ['twosNegative', 'Twos are −2', 'Off: a two counts as 2.'],
   ['flipOnDiscard', 'Discard, then flip', 'Throwing back a drawn card means turning one of yours over.'],
   ['outPenalty', 'Penalty for going out high', 'Go out without the lowest score and take 10 extra.'],
@@ -182,6 +186,10 @@ function renderSetup() {
         ${last}
       </div>`;
   };
+  const optRow = (key, on, title, sub) => `
+        <button class="toggle-row ${on ? 'on' : ''}" data-opt="${key}" role="switch" aria-checked="${!!on}">
+          <div><b>${title}</b><span>${sub}</span></div><i class="switch"></i>
+        </button>`;
   const modeNote = s.mode === 'table'
     ? 'Lay the iPad flat in the middle. Each hand faces the edge its player sits at.'
     : 'Hand the iPad around. The player whose turn it is gets the big hand at the bottom.';
@@ -203,6 +211,11 @@ function renderSetup() {
       <div class="panel glass">
         <h3>Holes</h3>
         <div class="seg">${seg([[3, '3 · quick'], [9, '9 · classic'], [18, '18 · full round']], s.holes, 'data-holes')}</div>
+      </div>
+      <div class="panel glass">
+        <h3>Help</h3>
+        ${optRow('guide', s.guide, 'Guided first hole', 'Gold rings show what to tap during hole one.')}
+        ${optRow('hints', app.settings.hints, 'Hint button', 'A lightbulb by your name suggests a move when you ask.')}
       </div>
       <div class="panel glass">
         <h3>House rules</h3>
@@ -238,6 +251,11 @@ $('#setup').addEventListener('click', (e) => {
   if (d.mode) s.mode = d.mode;
   else if (d.holes) s.holes = +d.holes;
   else if (d.rule) s.rules[d.rule] = !s.rules[d.rule];
+  else if (d.opt === 'guide') s.guide = !s.guide;
+  else if (d.opt === 'hints') {
+    app.settings.hints = !app.settings.hints;
+    store.set('settings', app.settings);
+  }
   else if (d.kind && seatBox) s.seats[+seatBox.dataset.seat].kind = d.kind;
   else if (d.level && seatBox) s.seats[+seatBox.dataset.seat].level = d.level;
   else return;
@@ -267,7 +285,7 @@ function startFromSetup() {
     return;
   }
   sfx.tap();
-  startMatch(players, { ...s.rules, holes: s.holes }, s.mode);
+  startMatch(players, { ...s.rules, holes: s.holes }, s.mode, s.guide);
 }
 
 // ---------- Match lifecycle ----------
@@ -291,13 +309,15 @@ function loadSave() {
   return s;
 }
 
-function startMatch(players, config, mode) {
+function startMatch(players, config, mode, coach = false) {
   app.game = G.newMatch(players, config);
+  app.game.coach = coach && players.some((pl) => pl.kind === 'human');
   app.mode = mode;
   app.viewer = -1;
   save();
   show('game');
   enterTable(true);
+  if (app.game.coach) openCoachIntro();
 }
 
 function resumeSaved() {
@@ -327,6 +347,9 @@ function enterTable(dealing) {
   app.flipDone = g.phase !== 'flip';
   app.outAnnounced = g.closer !== null;
   app.clusterAng = 0;
+  app.hint = null;
+  app.flash = {};
+  app.flashMark = {};
   chooseViewer();
   buildTable(dealing);
   layout();
@@ -362,7 +385,7 @@ function buildTable(dealing) {
       </button>`).join('');
     seat.innerHTML = `
       <div class="tray glass"><div class="grid">${slots}</div></div>
-      <div class="pill glass"><span class="dot"></span><span class="nm">${esc(pl.name)}</span><span class="sc"></span><span class="hint"></span></div>`;
+      <div class="pill glass"><span class="dot"></span><span class="nm">${esc(pl.name)}</span><span class="sc"></span><span class="hint"></span><button class="tip" aria-label="Hint" hidden><svg><use href="#i-bulb"/></svg></button></div>`;
     return seat;
   });
   const center = el('div', 'center', `
@@ -449,11 +472,81 @@ function hintFor(p) {
   return lh.closer === p ? 'Went out' : '';
 }
 
+// ---------- Hints and the guided first hole ----------
+
+const RANK_WORDS = { A: 'ace', J: 'jack', Q: 'queen', K: 'king', JK: 'joker' };
+const cardWord = (card) => RANK_WORDS[card.r] || card.r;
+const guided = () => !!app.game.coach && app.game.hole === 1;
+
+function isActing(p) {
+  const g = app.game;
+  return g.phase === 'flip' ? g.flipsLeft[p] > 0 : g.phase === 'play' && g.turn === p;
+}
+
+// Changes whenever the table does, so a hint never outlives the moment it was for.
+function stateSig() {
+  const g = app.game;
+  return [g.hole, g.turnCount, g.phase, g.drawn ? g.drawn.card.id : '', g.mustFlip, g.flipsLeft.join('')].join('|');
+}
+
+// The note and gold ring for a seat: always during a guided hole, otherwise
+// only after that player taps the lightbulb.
+function tipFor(p) {
+  if (!mayAct(p) || !isActing(p)) return null;
+  const asked = app.hint && app.hint.seat === p && app.hint.sig === stateSig();
+  if (!asked && !guided()) return null;
+  return buildTip(AI.advise(app.game, p), p);
+}
+
+function buildTip(a, p) {
+  const g = app.game;
+  const last = g.closer !== null ? 'Last turn. ' : '';
+  if (a.step === 'open') {
+    return { text: g.flipsLeft[p] === 2 ? 'Tap two cards to turn them over. Different columns is best.' : 'Now one more, in a different column.' };
+  }
+  if (a.step === 'flip') return { text: 'Tap a face-down card to turn it over.' };
+  const name = a.card ? cardWord(a.card) : '';
+  if (a.step === 'draw') {
+    if (a.pick === 'stock') {
+      return { text: `${last}${a.card ? `The ${name} showing won't help. ` : ''}Tap the draw pile.`, target: { kind: 'stock' } };
+    }
+    let why = `It is only worth ${signed(G.cardValue(a.card, g.config))}.`;
+    if (a.why === 'pair') why = 'It pairs with yours and that column scores zero.';
+    else if (a.why === 'replaceUp') why = `It beats your ${cardWord(a.old)} by ${a.saves}.`;
+    return { text: `${last}Take the ${name}. ${why}`, target: { kind: 'discard' } };
+  }
+  if (a.type === 'discard') {
+    const text = a.why === 'holdBack'
+      ? 'Throw it back. Going out now would leave you behind.'
+      : 'Not worth keeping. Tap the discard pile to throw it back.';
+    return { text, target: { kind: 'discard' } };
+  }
+  let text = `Swap it for your ${a.old ? cardWord(a.old) : ''}. Throwing it back would help the next player.`;
+  if (a.why === 'pair') text = `Put it with your other ${name}. A matching column scores zero.`;
+  else if (a.why === 'replaceDown') text = `${g.drawn?.from === 'stock' ? 'Worth keeping. ' : ''}Swap it for the ringed face-down card.`;
+  else if (a.saves > 0) text = `Swap it for your ${cardWord(a.old)} and save ${a.saves}.`;
+  return { text, target: { kind: 'slot', index: a.index } };
+}
+
+// A short note on a seat's name pill that clears itself.
+function flashOn(p, text, ms = 3600) {
+  const mark = {};
+  app.flash[p] = text;
+  app.flashMark[p] = mark;
+  sync();
+  setTimeout(() => {
+    if (app.flashMark[p] !== mark) return;
+    delete app.flash[p];
+    sync();
+  }, ms);
+}
+
 function sync() {
   const g = app.game;
   if (!g || !app.seatEls.length) return;
   const cfg = g.config;
   const over = g.phase === 'holeOver' || g.phase === 'matchOver';
+  const targets = [];
 
   g.hands.forEach((hand, p) => {
     const seat = app.seatEls[p];
@@ -476,7 +569,12 @@ function sync() {
       : g.phase === 'flip' && g.flipsLeft[p] > 0 && isHuman(p) && (app.mode === 'table' || p === app.viewer);
     seat.classList.toggle('active', active);
     $('.sc', seat).textContent = signed(over && g.lastHole ? g.lastHole.final[p] : G.scoreHand(hand, cfg, true));
-    $('.hint', seat).textContent = hintFor(p);
+    const tip = tipFor(p);
+    const flash = app.flash[p];
+    if (tip?.target) targets.push({ p, ...tip.target });
+    $('.pill', seat).classList.toggle('coach', !!(tip || flash));
+    $('.hint', seat).textContent = flash || (tip ? tip.text : hintFor(p));
+    $('.tip', seat).hidden = !(app.settings.hints && !tip && !flash && isActing(p) && mayAct(p));
   });
 
   const cluster = $('.cluster');
@@ -508,6 +606,9 @@ function sync() {
   } else {
     held.classList.add('off');
   }
+
+  document.querySelectorAll('#table .hinted').forEach((node) => node.classList.remove('hinted'));
+  for (const t of targets) (t.kind === 'slot' ? slotEl(t.p, t.index) : $(`#${t.kind}`)).classList.add('hinted');
 
   if (app.mode === 'table') {
     const want = over ? 0 : POS_ANGLE[g.players[g.turn].pos];
@@ -645,6 +746,7 @@ async function performSwap(index) {
       s.classList.add('pop');
       setTimeout(() => s.classList.remove('pop'), 750);
     }
+    if (guided() && isHuman(p)) flashOn(p, 'Pair. That column now scores zero.');
   }
 }
 
@@ -684,6 +786,15 @@ async function performFlip(p, index) {
 $('#table').addEventListener('click', (e) => {
   unlockAudio();
   if (!app.game) return;
+  const tipBtn = e.target.closest('.tip');
+  if (tipBtn) {
+    const p = +tipBtn.closest('.seat').dataset.seat;
+    if (!mayAct(p)) return;
+    app.hint = { seat: p, sig: stateSig() };
+    sfx.tap();
+    sync();
+    return;
+  }
   const slot = e.target.closest('.slot');
   if (slot) return void onCardTap(+slot.dataset.seat, +slot.dataset.i);
   const pile = e.target.closest('.pile');
@@ -838,6 +949,7 @@ function afterTurn() {
   if (g.closer !== null && !app.outAnnounced) {
     app.outAnnounced = true;
     sfx.out();
+    if (guided()) flashOn(g.closer, `${g.players[g.closer].name} is out. Everyone else gets one last turn.`, 4500);
   }
   nextTurn();
 }
@@ -899,6 +1011,14 @@ async function holeEnded() {
   await wait(1900);
   if (my !== app.epoch) return;
   if (g.phase === 'matchOver') recordMatch(g);
+  if (g.coach) {
+    // The guide covers one hole. Remember that this device has seen it.
+    g.coach = false;
+    g.coachWrap = true;
+    app.setup.guide = false;
+    store.set('setup', app.setup);
+    save();
+  }
   app.busy = false;
   sync();
   if (g.phase === 'matchOver') {
@@ -975,7 +1095,10 @@ function openScores() {
   if (g.phase === 'holeOver') {
     const low = Math.min(...g.lastHole.final);
     const best = g.players.filter((_, p) => g.lastHole.final[p] === low).map((pl) => esc(pl.name));
-    head = `<h2>Hole ${g.hole} complete</h2><p>${best.join(' and ')} took the hole with ${signed(low)}.</p>`;
+    const wrap = g.coachWrap
+      ? `<p>That is how every hole goes. The gold rings stop here${app.settings.hints ? ', and the lightbulb by your name gives a hint whenever you want one' : ''}.</p>`
+      : '';
+    head = `<h2>Hole ${g.hole} complete</h2><p>${best.join(' and ')} took the hole with ${signed(low)}.</p>${wrap}`;
     actions = `<button class="btn" data-act="close">Look at the table</button><button class="btn primary" data-act="next">Deal hole ${g.hole + 1}</button>`;
   } else if (g.phase === 'matchOver') {
     const win = G.winners(g);
@@ -995,6 +1118,7 @@ function openScores() {
     onAct: (act, close) => {
       close();
       if (act === 'next') {
+        g.coachWrap = false;
         G.nextHole(g);
         save();
         enterTable(true);
@@ -1077,10 +1201,41 @@ function openRules(rules) {
       <li><b>Going out.</b> When your last card is face up, everyone else gets one more turn. Then every card is turned over and scored.</li>
       ${extras}
     </ol>
+    ${app.settings.hints ? '<p><b>Stuck?</b> Tap the lightbulb by your name and the game suggests a move.</p>' : ''}
     <h3>Card values</h3>
     <div class="values">${values.map(([k, n]) => `<div>${k}<b>${n}</b></div>`).join('')}</div>
     <div class="actions"><button class="btn primary" data-act="close">Got it</button></div>`,
   { dismiss: true });
+}
+
+function openCoachIntro() {
+  const cfg = app.game.config;
+  const after = app.settings.hints
+    ? 'After this hole the rings stop. The lightbulb by your name gives a hint whenever you want one.'
+    : 'After this hole the rings stop and you are on your own.';
+  openSheet(`
+    <h2>Your first hole, guided</h2>
+    <ol>
+      <li><b>Low score wins.</b> Kings are 0${cfg.twosNegative ? ', aces are 1 and twos are \u22122' : ' and aces are 1'}. Jacks and queens cost 10.</li>
+      <li><b>Pairs cancel.</b> Two cards of the same rank in one column score zero.</li>
+      <li><b>Follow the gold.</b> A gold ring shows what to tap, and the note by your name says why.</li>
+    </ol>
+    <p>${after}</p>
+    <div class="actions">
+      <button class="btn" data-act="skip">Skip the guide</button>
+      <button class="btn primary" data-act="go">Start</button>
+    </div>`,
+  {
+    onAct: (act, close) => {
+      close();
+      if (act !== 'skip') return;
+      app.game.coach = false;
+      app.setup.guide = false;
+      store.set('setup', app.setup);
+      save();
+      sync();
+    },
+  });
 }
 
 function openMenu() {
@@ -1095,6 +1250,7 @@ function openMenu() {
       <button class="btn" data-act="rules">How to play</button>
       <button class="btn" data-act="mode">Switch to ${otherMode}</button>
       <button class="btn" data-act="sound">Sound: ${app.settings.sound ? 'on' : 'off'}</button>
+      <button class="btn" data-act="hints">Hint button: ${app.settings.hints ? 'on' : 'off'}</button>
       <button class="btn" data-act="home">Save and exit</button>
       <button class="btn danger" data-act="quit">End this game</button>
     </div>`,
@@ -1107,6 +1263,13 @@ function openMenu() {
         store.set('settings', app.settings);
         btn.textContent = `Sound: ${app.settings.sound ? 'on' : 'off'}`;
         sfx.tap();
+        return;
+      }
+      if (act === 'hints') {
+        app.settings.hints = !app.settings.hints;
+        store.set('settings', app.settings);
+        btn.textContent = `Hint button: ${app.settings.hints ? 'on' : 'off'}`;
+        sync();
         return;
       }
       if (act === 'quit') {
